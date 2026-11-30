@@ -10,10 +10,12 @@ import {
   BANKS, classifyStatementRow, detectStatement, matchOwnTransfers, mentionsOwner, ownTransferSignal, pairOwnTransfers, pairTransit, statementImportKeys,
   type BankCode, type ParsedStatement, type StatementDecision, type TransferCandidate, type TransferCounterpart,
 } from "@/lib/domain/statements";
-import { addDays, dayKeyOf, daysBetween, localDateTimeToInstant, startOfDayInstant } from "@/lib/domain/dates";
-import { FALLBACK_CATEGORY_KEY } from "@/lib/domain/constants";
+import { addDays, dayKeyOf, daysBetween, formatDayKeyShort, localDateTimeToInstant, startOfDayInstant } from "@/lib/domain/dates";
+import { DEBT_CATEGORY_KEY, FALLBACK_CATEGORY_KEY } from "@/lib/domain/constants";
 import { fromDb, toDb } from "@/lib/domain/money";
 import type { ImportLink, ImportSummary } from "@/lib/domain/importText";
+import { PAYMENT_MATCH_DAYS, matchPayments } from "@/lib/domain/engagement";
+import { restorePrincipal, settlePaymentWithTransaction } from "./payments";
 
 type ImportUser = { id: string; timezone: string };
 
@@ -106,12 +108,13 @@ export async function createStatementDraft(user: ImportUser, pdf: Uint8Array): P
     manual.map(t => ({ id: t.id, kind: t.kind, amount: fromDb(t.amount), day: dayKeyOf(t.occurredAt, user.timezone) })),
     daysBetween
   );
+  const paidRows = account ? await findRowsPaidByButton(user, account.id, statement, decisions, candidateIndexes.filter((_, n) => !manualDuplicates.has(n))) : new Set<number>();
 
   const rows: StoredRow[] = statement.rows.map((row, i) => ({
     ...row,
     key: keys[i],
     decision: decisions[i],
-    duplicate: importedKeys.has(keys[i]) ? "imported" : manualDuplicates.has(candidateIndexes.indexOf(i)) ? "manual" : null,
+    duplicate: importedKeys.has(keys[i]) ? "imported" : manualDuplicates.has(candidateIndexes.indexOf(i)) || paidRows.has(i) ? "manual" : null,
   }));
 
   const fresh = rows.filter(r => r.duplicate === null);
@@ -158,6 +161,74 @@ export async function createStatementDraft(user: ImportUser, pdf: Uint8Array): P
     },
   });
   return { ok: true, batchId: batch.id, summary };
+}
+
+/**
+ * Строки «погашение кредита», уже записанные кнопкой «Оплачено». Бот ставит такой расход на день нажатия,
+ * а банк — на свой день, поэтому сверка идёт с датой платежа по графику, а не ±1 день как для ручных записей.
+ */
+async function findRowsPaidByButton(user: ImportUser, accountId: string, statement: ParsedStatement, decisions: StatementDecision[], indexes: number[]) {
+  const debtRows = indexes.filter(i => {
+    const decision = decisions[i];
+    return decision.action === "import" && decision.kind === "EXPENSE" && decision.categoryKey === DEBT_CATEGORY_KEY;
+  });
+  if (debtRows.length === 0) return new Set<number>();
+  const days = debtRows.map(i => statement.rows[i].date).sort();
+  const paid = await prisma.transaction.findMany({
+    where: {
+      userId: user.id,
+      accountId,
+      importKey: null,
+      scheduledPaymentId: { not: null },
+      occurredAt: {
+        gte: startOfDayInstant(addDays(days[0], -PAYMENT_MATCH_DAYS), user.timezone),
+        lt: startOfDayInstant(addDays(days.at(-1)!, PAYMENT_MATCH_DAYS + 1), user.timezone),
+      },
+    },
+    select: { id: true, amount: true, occurredAt: true, scheduledPayment: { select: { dueOn: true } } },
+  });
+  const matches = matchPayments(
+    paid.map(t => ({ id: t.id, dueOn: t.scheduledPayment?.dueOn ?? dayKeyOf(t.occurredAt, user.timezone), amount: fromDb(t.amount) })),
+    debtRows.map(i => ({ id: String(i), day: statement.rows[i].date, amount: Math.abs(statement.rows[i].amount) })),
+  );
+  return new Set(matches.flatMap(m => m.transactionIds.map(Number)));
+}
+
+/** Строки выписки «погашение кредита», совпавшие с платежами по графику, закрывают эти платежи. Отмена импорта их вернёт. */
+async function linkImportedPayments(user: ImportUser, batchId: string) {
+  const rows = await prisma.transaction.findMany({
+    where: { importBatchId: batchId, kind: "EXPENSE", scheduledPaymentId: null, category: { key: DEBT_CATEGORY_KEY } },
+    select: { id: true, amount: true, occurredAt: true },
+  });
+  if (rows.length === 0) return [];
+  const days = rows.map(r => dayKeyOf(r.occurredAt, user.timezone)).sort();
+  const pending = await prisma.scheduledPayment.findMany({
+    where: { userId: user.id, status: "PENDING", dueOn: { gte: addDays(days[0], -PAYMENT_MATCH_DAYS), lte: addDays(days.at(-1)!, PAYMENT_MATCH_DAYS) } },
+    include: { obligation: true },
+  });
+  const matches = matchPayments(
+    pending.map(p => ({ id: p.id, dueOn: p.dueOn, amount: fromDb(p.amount) })),
+    rows.map(r => ({ id: r.id, day: dayKeyOf(r.occurredAt, user.timezone), amount: fromDb(r.amount) })),
+  );
+  if (matches.length === 0) return [];
+
+  return prisma.$transaction(async tx => {
+    const batch = await tx.importBatch.findUniqueOrThrow({ where: { id: batchId } });
+    const summary = summaryOf(batch);
+    const links: ImportLink[] = [...(summary.links ?? [])];
+    const titles: string[] = [];
+    for (const match of matches) {
+      const payment = pending.find(p => p.id === match.paymentId)!;
+      const row = rows.find(r => r.id === match.primaryId)!;
+      links.push({ paymentId: payment.id, principal: await settlePaymentWithTransaction(tx, payment, row.id, row.occurredAt) });
+      titles.push(`${payment.obligation.title} (${formatDayKeyShort(payment.dueOn)})`);
+    }
+    await tx.importBatch.update({
+      where: { id: batchId },
+      data: { summary: { ...summary, links, linkedPayments: titles } as unknown as Prisma.InputJsonValue },
+    });
+    return titles;
+  }, { timeout: 30_000 });
 }
 
 /** Счёт для переводов «На Kaspi Депозит»: сначала накопительный с «депозит» в названии, иначе первый накопительный */
@@ -451,6 +522,14 @@ export async function applyImport(user: ImportUser, batchId: string): Promise<Ap
       console.error("Relink transfers failed:", error instanceof Error ? error.message : String(error));
     }
 
+    // Погашения кредитов из выписки закрывают платежи по графику — не нужно жать «Оплачено»
+    try {
+      const linkedPayments = await linkImportedPayments(user, batch.id);
+      if (linkedPayments.length > 0) result.linkedPayments = linkedPayments;
+    } catch (error) {
+      console.error("Link payments failed:", error instanceof Error ? error.message : String(error));
+    }
+
     return { ok: true, summary: result };
   } catch (error) {
     // Счёт, созданный для этого импорта, не должен остаться пустым
@@ -690,7 +769,8 @@ export async function cancelImport(user: ImportUser, batchId: string) {
     let removed = 0;
     if (batch.status === "APPLIED") {
       const summary = summaryOf(batch);
-      for (const link of summary.links ?? []) {
+      // В обратном порядке: последнее изменение откатывается первым (важно, если один кредит закрыт двумя платежами)
+      for (const link of [...(summary.links ?? [])].reverse()) {
         if ("txId" in link) {
           await tx.transaction.updateMany({ where: { id: link.txId, userId: user.id }, data: link.before });
         } else if ("restore" in link) {
@@ -701,6 +781,10 @@ export async function cancelImport(user: ImportUser, batchId: string) {
               occurredAt: new Date(r.occurredAt!), note: r.note, source: r.source!, rawInput: r.rawInput, importBatchId: r.importBatchId, importKey: r.importKey,
             },
           }).catch(() => undefined);
+        } else if ("paymentId" in link) {
+          // Платёж, закрытый строкой этой выписки, снова ждёт оплаты; сама строка удалится ниже вместе с импортом
+          await tx.scheduledPayment.updateMany({ where: { id: link.paymentId, userId: user.id }, data: { status: "PENDING", paidAt: null } });
+          await restorePrincipal(tx, link.principal);
         } else {
           await tx.account.updateMany({ where: { id: link.accountId, userId: user.id }, data: { openingBalance: { decrement: toDb(link.openingDelta) } } });
         }

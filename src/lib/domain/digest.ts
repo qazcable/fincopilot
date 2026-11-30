@@ -4,6 +4,7 @@ import { formatMoney } from "./money";
 import { limitProgress } from "./limits";
 import { escapeHtml } from "./text";
 import type { BudgetResult } from "./budget";
+import { ASSUME_AFTER_DAYS } from "./engagement";
 
 export type CategoryAmount = { emoji: string; name: string; amount: number };
 export type LimitLine = { emoji: string; name: string; spent: number; limit: number };
@@ -50,15 +51,28 @@ export type MorningInput = {
   budget: BudgetResult;
   duePayments: DuePayment[];
   limits: LimitLine[];
+  // Просроченные платежи, о которых спрашиваем «Оплатили?»
+  askPayments?: DuePayment[];
+  // Платежи, которые без ответа сочтены оплаченными
+  assumedPayments?: DuePayment[];
+  // «Как выбраться» при нехватке денег
+  recovery?: string[];
 };
+
+const paymentLine = (payment: DuePayment) => `• ${escapeHtml(payment.title)} — ${formatMoney(payment.amount)}, ${formatDayKey(payment.dueOn)}`;
 
 export function formatMorning(input: MorningInput) {
   const { budget } = input;
   const lines: string[] = [];
+  const recovery = input.recovery ?? [];
 
   if (budget.status === "over" && budget.free < 0) {
     lines.push(`☀️ До ${formatDayKey(input.horizon)} не хватает <b>${formatMoney(-budget.free)}</b> на обязательные платежи.`);
-    lines.push("Сегодня лучше обойтись без необязательных трат.");
+    if (recovery.length > 0) {
+      lines.push("", "<b>Как выбраться</b>", ...recovery.map(tip => `• ${escapeHtml(tip)}`), "", "Сегодня — только необходимое.");
+    } else {
+      lines.push("Сегодня лучше обойтись без необязательных трат.");
+    }
   } else {
     lines.push(`☀️ Сегодня можно потратить <b>${formatMoney(Math.max(0, budget.leftToday))}</b>`);
     const until = input.hasIncomeSchedule ? `до зарплаты ${formatDayKey(input.horizon)}` : `до ${formatDayKey(input.horizon)}`;
@@ -70,6 +84,15 @@ export function formatMorning(input: MorningInput) {
     for (const payment of input.duePayments) {
       lines.push(`• ${escapeHtml(payment.title)} — ${formatMoney(payment.amount)}, ${relativeDays(daysBetween(input.today, payment.dueOn))}`);
     }
+  }
+
+  const ask = input.askPayments ?? [];
+  if (ask.length > 0) {
+    lines.push("", "❓ <b>Оплатили?</b>", ...ask.map(paymentLine), `Нажмите кнопку ниже. Без ответа через ${pluralDays(ASSUME_AFTER_DAYS)} сочту оплаченным.`);
+  }
+  const assumed = input.assumedPayments ?? [];
+  if (assumed.length > 0) {
+    lines.push("", "✅ <b>Считаю оплаченным</b>", ...assumed.map(paymentLine), "Если нет — нажмите «Не оплачен».");
   }
 
   const warnings = limitLines(input.limits, true);

@@ -1,6 +1,8 @@
 import "server-only";
 import { cache } from "react";
+import { after } from "next/server";
 import { prisma } from "./prisma";
+import { activityIsStale, touchActivity } from "./activity";
 import { readSession } from "./session";
 import type { TelegramUser } from "./telegram-auth";
 import { DEFAULT_CATEGORIES } from "@/lib/domain/constants";
@@ -21,7 +23,9 @@ async function findCurrentUser() {
   if (userId) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     // Доступ могли закрыть после входа — сессия больше не действует
-    return user && hasAccess(user) ? user : null;
+    if (!user || !hasAccess(user)) return null;
+    if (activityIsStale(user.lastActiveAt)) after(() => touchActivity({ id: user.id }));
+    return user;
   }
 
   // Локальная разработка в обычном браузере, без Telegram

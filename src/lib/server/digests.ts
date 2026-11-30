@@ -14,12 +14,12 @@ import {
   type CategoryAmount, type EveningInput, type MorningInput, type WeeklyInput,
 } from "@/lib/domain/digest";
 import { eveningCard, morningCard, weeklyCard, type CardData } from "@/lib/domain/cards";
+import { paymentNudge } from "@/lib/domain/engagement";
+import { assumeStalePayments } from "./payments";
 
 type DigestUser = { id: string; timezone: string; cushion: bigint };
 
 export type BotMessage = { text: string; keyboard?: InlineKeyboard; card?: CardData };
-
-const REMINDER_DAYS = 2;
 
 async function categoryTotals(user: DigestUser, from: DayKey, toExclusive: DayKey, options: { excludePayments?: boolean } = {}) {
   const range = { gte: startOfDayInstant(from, user.timezone), lt: startOfDayInstant(toExclusive, user.timezone) };
@@ -52,11 +52,16 @@ async function categoryTotals(user: DigestUser, from: DayKey, toExclusive: DayKe
   return { items, expense: items.reduce((sum, c) => sum + c.amount, 0), income: fromDb(income._sum.amount) + net.income };
 }
 
-/** Утро: лимит на день, платежи в ближайшие 2 дня (с кнопками «Оплачено») и предупреждения лимитов */
-export async function buildMorning(user: DigestUser): Promise<BotMessage & { paymentIds: string[] }> {
+/**
+ * Утро: лимит на день, платежи в ближайшие 2 дня (кнопки «Оплачено»), вопрос «Оплатили?» о вчерашних,
+ * сообщение о платежах, сочтённых оплаченными без ответа, и предупреждения лимитов.
+ */
+export async function buildMorning(user: DigestUser): Promise<BotMessage & { paymentIds: string[]; askedIds: string[] }> {
+  const assumed = await assumeStalePayments(user, true);
   const snapshot = await getBudgetSnapshot(user);
   const { year, month } = parseKey(snapshot.today);
-  const due = snapshot.pendingPayments.filter(p => daysBetween(snapshot.today, p.dueOn) <= REMINDER_DAYS);
+  const due = snapshot.pendingPayments.filter(p => paymentNudge(p, snapshot.today) === "upcoming");
+  const ask = snapshot.pendingPayments.filter(p => paymentNudge(p, snapshot.today) === "ask");
 
   const input: MorningInput = {
     today: snapshot.today,
@@ -65,6 +70,9 @@ export async function buildMorning(user: DigestUser): Promise<BotMessage & { pay
     budget: snapshot.budget,
     duePayments: due,
     limits: await getMonthLimitLines(user, year, month),
+    askPayments: ask,
+    assumedPayments: assumed.map(p => ({ title: p.obligation.title, amount: fromDb(p.amount), dueOn: p.dueOn })),
+    recovery: snapshot.recovery,
   };
   let text = formatMorning(input);
   let gapWarning: string | null = null;
@@ -79,7 +87,16 @@ export async function buildMorning(user: DigestUser): Promise<BotMessage & { pay
 
   const keyboard = new InlineKeyboard();
   for (const payment of due) keyboard.text(`✅ ${payment.title} — ${formatMoney(payment.amount)}`, `q:${payment.id}`).style("success").row();
-  return { text, keyboard: due.length ? keyboard : undefined, paymentIds: due.map(p => p.id), card: morningCard(input, gapWarning) };
+  for (const payment of ask) keyboard.text(`✅ Оплачено: ${payment.title}`, `q:${payment.id}`).style("success").text("⏳ Ещё нет", `qn:${payment.id}`).row();
+  for (const payment of assumed) keyboard.text(`↩️ Не оплачен: ${payment.obligation.title}`, `pr:${payment.id}`).row();
+  const hasButtons = due.length + ask.length + assumed.length > 0;
+  return {
+    text,
+    keyboard: hasButtons ? keyboard : undefined,
+    paymentIds: due.map(p => p.id),
+    askedIds: ask.map(p => p.id),
+    card: morningCard(input, gapWarning),
+  };
 }
 
 export async function buildEvening(user: DigestUser): Promise<BotMessage> {

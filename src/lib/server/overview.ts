@@ -8,6 +8,7 @@ import { fromDb } from "@/lib/domain/money";
 import { NOT_PEER_OUT, NOT_TRANSIT } from "@/lib/domain/constants";
 import { peerSums } from "./peer";
 import { previousIncomeDate, summarizeGoals } from "@/lib/domain/goals";
+import { recoveryTips } from "@/lib/domain/recovery";
 
 type BudgetUser = { id: string; timezone: string; cushion: bigint };
 
@@ -58,6 +59,8 @@ export async function getBudgetSnapshot(user: BudgetUser) {
     amount: fromDb(p.amount),
     title: p.obligation.title,
     kind: p.obligation.kind,
+    askedOn: p.askedOn,
+    snoozedUntil: p.snoozedUntil,
   }));
 
   const spentToday = Math.max(0, fromDb(spentTodayAgg._sum.amount) + todayPeer.out - peerCarry);
@@ -77,10 +80,21 @@ export async function getBudgetSnapshot(user: BudgetUser) {
     ? calculateBudget({ today: tomorrow, horizon, balance: budgetBalance, cushion: fromDb(user.cushion), pendingPayments, spentToday: 0, goalReserve: goals.reserve }).dailyLimit
     : 0;
 
+  const recovery = recoveryTips({
+    shortfall: -budget.free,
+    horizon,
+    hasIncomeSchedule: incomes.length > 0,
+    goalReserve: budget.reservedForGoals,
+    cushion: fromDb(user.cushion),
+    savings: accounts.filter(a => !a.inBudget).map(a => ({ name: a.name, balance: a.balance })),
+    payments: pendingPayments.filter(p => p.dueOn < horizon),
+  });
+
   return {
     today,
     horizon,
     hasIncomeSchedule: incomes.length > 0,
+    recovery,
     accounts,
     totalBalance: accounts.reduce((sum, a) => sum + a.balance, 0),
     budgetBalance,

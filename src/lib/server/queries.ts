@@ -309,6 +309,7 @@ export async function getSettingsData(user: AppUser) {
     eveningDigest: user.eveningDigest,
     weeklyDigest: user.weeklyDigest,
     digestCards: user.digestCards,
+    statementReminders: user.statementReminders,
     apiKeyHint: user.apiKeyHint,
   };
 }

@@ -51,7 +51,7 @@ export default async function SettingsPage() {
         <CurrencySection currency={user.currency} secondary={user.secondaryCurrency} ratesDate={nbk.date} />
         <TransferSuggestions suggestions={transferSuggestions} />
         <ImportSection imports={imports} botUsername={botUsername} />
-        <PreferencesSection cushion={data.cushion} timezone={data.timezone} remindersEnabled={data.remindersEnabled} morningDigest={data.morningDigest} eveningDigest={data.eveningDigest} weeklyDigest={data.weeklyDigest} digestCards={data.digestCards} />
+        <PreferencesSection cushion={data.cushion} timezone={data.timezone} remindersEnabled={data.remindersEnabled} morningDigest={data.morningDigest} eveningDigest={data.eveningDigest} weeklyDigest={data.weeklyDigest} digestCards={data.digestCards} statementReminders={data.statementReminders} />
         <ShortcutSection apiKeyHint={data.apiKeyHint} endpoint={`${origin}/api/shortcut`} installUrl={shortcut.install} audioInstallUrl={shortcut.audio} />
 
         <CloseAppButton variant="row" />

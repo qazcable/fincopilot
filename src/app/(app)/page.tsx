@@ -82,6 +82,7 @@ export default async function HomePage() {
           horizon={data.horizon}
           today={data.today}
           hasIncomeSchedule={data.hasIncomeSchedule}
+          recovery={data.recovery}
         />
 
         <Link href="/forecast" className="pressable block">

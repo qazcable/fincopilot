@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { findUserByApiKey } from "@/lib/server/api-key";
+import { activityIsStale, touchActivity } from "@/lib/server/activity";
 import { runWithCurrency } from "@/lib/server/currency-context";
 import { captureAudio, captureSms, captureText, captureWallet } from "@/lib/server/capture";
 import { buildMultiReceipt, buildReceipt } from "@/lib/server/receipt";
@@ -20,6 +21,7 @@ function text(body: string, status = 200) {
 export async function POST(req: NextRequest) {
   const user = await findUserByApiKey(req.headers.get("authorization"));
   if (!user) return text("Неверный ключ. Создайте новый в настройках FinCopilot.", 401);
+  if (activityIsStale(user.lastActiveAt)) await touchActivity({ id: user.id });
   // Суммы в ответе и чеках — в валюте пользователя
   return runWithCurrency(user.currency, () => handle(req, user));
 }

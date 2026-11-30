@@ -8,7 +8,9 @@ export type ImportLink =
   | { txId: string; before: { kind: string; accountId: string; toAccountId: string | null; categoryId: string | null } }
   | { accountId: string; openingDelta: number }
   // Поступление, удалённое при связывании перевода: сохраняется целиком, чтобы восстановить
-  | { restore: Record<string, string | null> };
+  | { restore: Record<string, string | null> }
+  // Платёж по графику, отмеченный оплаченным по строке выписки, и остаток долга до этого
+  | { paymentId: string; principal: { obligationId: string; principalLeft: string | null; completedAt: string | null } };
 
 export type ImportSummary = {
   // Старые черновики Kaspi сохранялись без банка
@@ -38,6 +40,8 @@ export type ImportSummary = {
   linkedTransfers?: number;
   // Пары «друг прислал — отправил дальше», перенесённые в «Транзит»
   transitPairs?: number;
+  // Платежи по кредитам, найденные в выписке и отмеченные оплаченными
+  linkedPayments?: string[];
   links?: ImportLink[];
   linkedKeys?: string[];
   createdAccountId?: string | null;
@@ -92,6 +96,7 @@ export function formatImportApplied(summary: ImportSummary) {
   if (summary.closingBalance !== null) lines.push(`Баланс карты: ${formatMoney(summary.closingBalance)}`);
   if (summary.linkedTransfers) lines.push(`🔗 Связано переводов между своими картами: ${summary.linkedTransfers}`);
   if (summary.transitPairs) lines.push(`🔄 Транзит друзей (пришло и ушло дальше): ${summary.transitPairs} — не считаю доходом и расходом`);
+  if (summary.linkedPayments?.length) lines.push(`🧾 Нашёл в выписке и отметил оплаченными: ${summary.linkedPayments.map(escapeHtml).join(", ")}`);
   lines.push("", "Категории подобраны автоматически — поправить можно в истории. Исправленные магазины я запомню.");
   return lines.join("\n");
 }

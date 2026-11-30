@@ -67,6 +67,30 @@ describe("digest texts", () => {
     expect(text).toContain(money("не хватает <b>20 000 ₸</b>"));
   });
 
+  it("при минусе — шаги «Как выбраться» вместо общей фразы", () => {
+    const over = calculateBudget({ today: "2026-09-15", horizon: "2026-09-25", balance: 10_000_00, cushion: 0, spentToday: 0, pendingPayments: [{ dueOn: "2026-09-20", amount: 30_000_00 }] });
+    const text = formatMorning({
+      today: "2026-09-15", horizon: "2026-09-25", hasIncomeSchedule: true, budget: over, duePayments: [], limits: [],
+      recovery: ["Перевести с «Депозит & Co» — там 50 000 ₸", "Станет легче 25 сентября — после зарплаты"],
+    });
+    expect(text).toContain("<b>Как выбраться</b>");
+    expect(text).toContain("• Перевести с «Депозит &amp; Co»");
+    expect(text).not.toContain("лучше обойтись");
+  });
+
+  it("спрашивает «Оплатили?» о просроченных и сообщает о сочтённых оплаченными", () => {
+    const text = formatMorning({
+      today: "2026-09-15", horizon: "2026-09-25", hasIncomeSchedule: true, budget, duePayments: [], limits: [],
+      askPayments: [{ title: "Каспи", amount: 237_000_00, dueOn: "2026-09-14" }],
+      assumedPayments: [{ title: "Интернет", amount: 9_000_00, dueOn: "2026-09-10" }],
+    });
+    expect(text).toContain("❓ <b>Оплатили?</b>");
+    expect(text).toContain(money("• Каспи — 237 000 ₸, 14 сентября"));
+    expect(text).toContain("через 3 дня сочту оплаченным");
+    expect(text).toContain("✅ <b>Считаю оплаченным</b>");
+    expect(text).toContain(money("• Интернет — 9 000 ₸, 10 сентября"));
+  });
+
   it("evening summarises the day", () => {
     const text = formatEvening({
       today: "2026-09-15", horizon: "2026-09-25", budget, spentToday: 9_200_00, incomeToday: 0,

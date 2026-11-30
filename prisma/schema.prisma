@@ -32,6 +32,10 @@ model User {
   weeklyDigest     Boolean  @default(true)
   // Итоги в боте картинкой-карточкой (иначе — текстом)
   digestCards      Boolean  @default(true)
+  // По воскресеньям просить свежую выписку банка
+  statementReminders Boolean @default(true)
+  // Последнее действие человека в боте, приложении или быстрой команде. Кто давно молчит — не получает ежедневных итогов
+  lastActiveAt     DateTime?
   // Локальные даты (YYYY-MM-DD) последней отправки — защита от дублей при повторном запуске крона
   lastMorningOn    String?
   lastEveningOn    String?
@@ -39,6 +43,7 @@ model User {
   // Дедупликация напоминаний жизненного цикла (тот же паттерн, что выше)
   lastTrialReminderOn String?
   lastWinbackOn        String?
+  lastStatementReminderOn String?
   winbackCount         Int      @default(0)
   onboardedAt      DateTime?
   // Настройка в чате с ботом: шаг balance | day | amount и ответы, собранные до завершения
@@ -338,6 +343,12 @@ model ScheduledPayment {
   status       String       @default("PENDING")
   paidAt       DateTime?
   remindedAt   DateTime?
+  // Когда после даты платежа спросили «Оплатили?» (локальная дата); без ответа платёж потом считается оплаченным
+  askedOn      String?
+  // Человек ответил «Ещё нет» — до этой даты не спрашивать
+  snoozedUntil String?
+  // Оплата не подтверждена, а предположена: можно вернуть кнопкой «Не оплачен»
+  assumed      Boolean      @default(false)
   transaction  Transaction?
 
   @@unique([obligationId, dueOn])

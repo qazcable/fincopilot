@@ -18,7 +18,8 @@ export function BudgetHero({
   horizon,
   today,
   hasIncomeSchedule,
-}: { budget: BudgetResult; horizon: string; today: string; hasIncomeSchedule: boolean }) {
+  recovery = [],
+}: { budget: BudgetResult; horizon: string; today: string; hasIncomeSchedule: boolean; recovery?: string[] }) {
   const status = STATUS[budget.status];
   const spent = budget.dailyLimit - budget.leftToday;
   const progress = budget.dailyLimit > 0 ? Math.min(100, Math.max(0, (spent / budget.dailyLimit) * 100)) : 100;
@@ -57,7 +58,22 @@ export function BudgetHero({
 
       <div className="relative mt-4 border-t border-line pt-3.5 text-[13px] leading-snug text-muted">
         {shortfall ? (
-          <>До {formatDayKey(horizon, today).toLowerCase()} не хватает <Money value={-budget.free} className="font-semibold text-negative" /> на обязательные платежи</>
+          <>
+            До {formatDayKey(horizon, today).toLowerCase()} не хватает <Money value={-budget.free} className="font-semibold text-negative" /> на обязательные платежи
+            {recovery.length > 0 && (
+              <>
+                <p className="mt-3 font-semibold text-fg">Как выбраться</p>
+                <ul className="mt-1.5 space-y-1.5">
+                  {recovery.map(tip => (
+                    <li key={tip} className="flex gap-2">
+                      <span aria-hidden className="text-accent">•</span>
+                      <span>{tip}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </>
         ) : (
           <>Лимит на {pluralDays(budget.daysLeft)} — до {hasIncomeSchedule ? "зарплаты " : ""}{formatDayKey(horizon, today).toLowerCase()}. {budget.reservedForGoals > 0 ? "Платежи, цели и подушка" : "Платежи и подушка"} уже вычтены.</>
         )}

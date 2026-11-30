@@ -130,6 +130,7 @@ const preferencesSchema = z.object({
   eveningDigest: z.boolean(),
   weeklyDigest: z.boolean(),
   digestCards: z.boolean(),
+  statementReminders: z.boolean(),
 });
 
 export async function savePreferences(input: z.infer<typeof preferencesSchema>): Promise<ActionResult> {

@@ -14,10 +14,12 @@ import { FREE_LIMITS, PRICE, planLabel, planState, priceText } from "@/lib/domai
 import { FEEDBACK_PROMPT, authorLine, feedbackRecipients, saveFeedback } from "./feedback";
 import { captureAudio, captureText, type CaptureResult, type CapturedItem } from "./capture";
 import { deleteTransaction } from "./ledger";
-import { markPaymentPaid } from "./payments";
+import { assumeStalePayments, markPaymentPaid, markPaymentsAsked, reopenAssumedPayment, snoozePayment } from "./payments";
+import { activityIsStale, isActiveUser, touchActivity } from "./activity";
+import { ASSUME_AFTER_DAYS, SNOOZE_DAYS, paymentNudge } from "@/lib/domain/engagement";
 import { budgetLine, buildMultiReceipt, buildReceipt, escapeHtml, siblingTransactionIds } from "./receipt";
 import { formatMoney, fromDb } from "@/lib/domain/money";
-import { addDays, dayKeyOf, formatDayKeyShort, plural, relativeDays, daysBetween } from "@/lib/domain/dates";
+import { addDays, dayKeyOf, formatDayKey, formatDayKeyShort, plural, pluralDays, relativeDays, daysBetween, weekdayOf } from "@/lib/domain/dates";
 import { formatLimitAlert, isMonday } from "@/lib/domain/digest";
 import { buildEvening, buildLimitsMessage, buildMorning, buildWeekly, type BotMessage } from "./digests";
 import { evaluateCategoryLimit } from "./limits";
@@ -378,12 +380,13 @@ async function replyWithAdvice(ctx: Context, user: Parameters<typeof askAdvisor>
 }
 
 function registerHandlers(bot: Bot) {
-  // Все суммы в ответах бота — в валюте пользователя
+  // Все суммы в ответах бота — в валюте пользователя; заодно отмечаем, что человек пользуется ботом
   bot.use(async (ctx, next) => {
-    const currency = ctx.from
-      ? (await prisma.user.findUnique({ where: { telegramId: BigInt(ctx.from.id) }, select: { currency: true } }))?.currency
+    const user = ctx.from
+      ? await prisma.user.findUnique({ where: { telegramId: BigInt(ctx.from.id) }, select: { id: true, currency: true, lastActiveAt: true } })
       : null;
-    await runWithCurrency(currency, next);
+    if (user && activityIsStale(user.lastActiveAt)) await touchActivity({ id: user.id });
+    await runWithCurrency(user?.currency ?? null, next);
   });
 
   // Настройка в чате: её ответы перехватываются раньше записи трат
@@ -473,6 +476,7 @@ function registerHandlers(bot: Bot) {
     await ctx.replyWithChatAction(user.digestCards ? "upload_photo" : "typing").catch(() => undefined);
     const morning = await buildMorning(user);
     await sendBotMessage(ctx.api, ctx.chat!.id, morning, { cards: user.digestCards, markup: morning.keyboard ?? openAppKeyboard("Подробнее") });
+    await markPaymentsAsked(morning.askedIds, dayKeyOf(new Date(), user.timezone));
   }
 
   async function runWeek(ctx: Context) {
@@ -1105,17 +1109,49 @@ function registerHandlers(bot: Bot) {
     await ctx.editMessageReplyMarkup({ reply_markup: receiptKeyboard(ctx.match[1]) });
   });
 
-  // ✅ Оплачено из утренних итогов: убираем только нажатую кнопку, текст итогов остаётся
+  // Убираем кнопки этого платежа («Оплачено», «Ещё нет», «Не оплачен»), текст итогов и остальные кнопки остаются
+  async function dropPaymentButtons(ctx: Context, paymentId: string) {
+    const rows = ctx.callbackQuery?.message?.reply_markup?.inline_keyboard ?? [];
+    const remaining = rows
+      .map(row => row.filter(button => !("callback_data" in button) || !button.callback_data?.endsWith(`:${paymentId}`)))
+      .filter(row => row.length > 0);
+    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: remaining } }).catch(() => undefined);
+  }
+
+  // ✅ Оплачено из утренних итогов
   bot.callbackQuery(/^q:(\w+)$/, async ctx => {
     const user = await userFromContext(ctx);
     if (!user) return;
     const payment = await markPaymentPaid(user.id, ctx.match[1]);
     await ctx.answerCallbackQuery(payment ? `✅ ${payment.obligation.title} — оплачено` : "Уже оплачено");
-    const rows = ctx.callbackQuery.message?.reply_markup?.inline_keyboard ?? [];
-    const remaining = rows
-      .map(row => row.filter(button => !("callback_data" in button) || button.callback_data !== ctx.callbackQuery.data))
-      .filter(row => row.length > 0);
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: remaining } }).catch(() => undefined);
+    await dropPaymentButtons(ctx, ctx.match[1]);
+  });
+
+  // ⏳ Ещё нет — спросим снова через несколько дней, а платёж пока остаётся в резерве
+  bot.callbackQuery(/^qn:(\w+)$/, async ctx => {
+    const user = await userFromContext(ctx);
+    if (!user) return;
+    const payment = await snoozePayment(user.id, ctx.match[1], dayKeyOf(new Date(), user.timezone));
+    await ctx.answerCallbackQuery(payment ? `Хорошо, спрошу через ${pluralDays(SNOOZE_DAYS)}` : "Платёж уже закрыт");
+    await dropPaymentButtons(ctx, ctx.match[1]);
+  });
+
+  // ↩️ Не оплачен — платёж, сочтённый оплаченным без ответа, снова ждёт оплаты
+  bot.callbackQuery(/^pr:(\w+)$/, async ctx => {
+    const user = await userFromContext(ctx);
+    if (!user) return;
+    const payment = await reopenAssumedPayment(user.id, ctx.match[1], dayKeyOf(new Date(), user.timezone));
+    await ctx.answerCallbackQuery(payment ? `Вернул в неоплаченные — спрошу через ${pluralDays(SNOOZE_DAYS)}` : "Уже поменялось");
+    await dropPaymentButtons(ctx, ctx.match[1]);
+  });
+
+  // Не напоминать про выписку по воскресеньям
+  bot.callbackQuery("sr:off", async ctx => {
+    const user = await userFromContext(ctx);
+    if (!user) return;
+    await prisma.user.update({ where: { id: user.id }, data: { statementReminders: false } });
+    await ctx.answerCallbackQuery("Больше не напомню. Включить можно в настройках");
+    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
   });
 
   // ✅ Оплачено (из отдельного напоминания)
@@ -1208,34 +1244,88 @@ export async function notifyReferralReward(referrerTelegramId: bigint, days: num
 
 type ScheduledUser = Awaited<ReturnType<typeof prisma.user.findMany>>[number];
 
-/** Отдельные напоминания о платежах — для тех, кто выключил утренние итоги */
-async function sendPaymentReminders(bot: Bot, user: ScheduledUser) {
+/**
+ * Платежи для тех, кто не получает утренних итогов (выключил их или давно не заходил):
+ * одно напоминание перед датой, вопрос «Оплатили?» после неё и «считаю оплаченным», если ответа нет.
+ * Тем, кто давно не заходит, вопросы не задаём — неотвеченные платежи молча считаются оплаченными.
+ */
+async function sendPaymentNudges(bot: Bot, user: ScheduledUser, options: { remind: boolean; canAsk: boolean }) {
+  const chatId = String(user.telegramId);
   const today = dayKeyOf(new Date(), user.timezone);
-  const payments = await prisma.scheduledPayment.findMany({
-    where: { userId: user.id, status: "PENDING", remindedAt: null },
+  let sent = 0;
+
+  const assumed = await assumeStalePayments(user, options.canAsk);
+  if (options.canAsk && assumed.length > 0) {
+    const keyboard = new InlineKeyboard();
+    for (const payment of assumed) keyboard.text(`↩️ Не оплачен: ${payment.obligation.title}`, `pr:${payment.id}`).row();
+    const list = assumed.map(p => `• ${escapeHtml(p.obligation.title)} — ${formatMoney(fromDb(p.amount))}, ${formatDayKey(p.dueOn)}`);
+    await bot.api.sendMessage(chatId, lines("✅ " + h("Считаю оплаченным"), ...list, "", muted("Если нет — нажмите «Не оплачен».")), { parse_mode: "HTML", reply_markup: keyboard });
+    sent++;
+  }
+  if (!options.remind) return sent;
+
+  const pending = await prisma.scheduledPayment.findMany({
+    where: { userId: user.id, status: "PENDING" },
     include: { obligation: true },
     orderBy: { dueOn: "asc" },
   });
-  let sent = 0;
-  for (const payment of payments) {
-    const diff = daysBetween(today, payment.dueOn);
-    if (diff > 2) continue;
-    const text = `${diff < 0 ? "⚠️" : "🔔"} <b>${escapeHtml(payment.obligation.title)}</b> — ${formatMoney(fromDb(payment.amount))}\nПлатёж ${relativeDays(diff)}`;
-    await bot.api.sendMessage(String(user.telegramId), text, {
-      parse_mode: "HTML",
-      reply_markup: new InlineKeyboard().text("✅ Оплачено", `p:${payment.id}`).style("success"),
-    });
-    await prisma.scheduledPayment.update({ where: { id: payment.id }, data: { remindedAt: new Date() } });
-    sent++;
+  for (const payment of pending) {
+    const nudge = paymentNudge(payment, today, options.canAsk);
+    const title = `<b>${escapeHtml(payment.obligation.title)}</b> — ${formatMoney(fromDb(payment.amount))}`;
+    if (nudge === "upcoming" && !payment.remindedAt) {
+      await bot.api.sendMessage(chatId, `🔔 ${title}\nПлатёж ${relativeDays(daysBetween(today, payment.dueOn))}`, {
+        parse_mode: "HTML",
+        reply_markup: new InlineKeyboard().text("✅ Оплачено", `p:${payment.id}`).style("success"),
+      });
+      await prisma.scheduledPayment.update({ where: { id: payment.id }, data: { remindedAt: new Date() } });
+      sent++;
+    } else if (nudge === "ask") {
+      await bot.api.sendMessage(chatId, lines(`❓ ${title}`, `Платёж был ${formatDayKey(payment.dueOn, today).toLowerCase()}. Оплатили?`, muted(`Без ответа через ${pluralDays(ASSUME_AFTER_DAYS)} сочту оплаченным.`)), {
+        parse_mode: "HTML",
+        reply_markup: new InlineKeyboard().text("✅ Оплачено", `p:${payment.id}`).style("success").text("⏳ Ещё нет", `qn:${payment.id}`),
+      });
+      await markPaymentsAsked([payment.id], today);
+      sent++;
+    }
   }
   return sent;
+}
+
+/** По воскресеньям вечером — просьба прислать выписку: она сама запишет траты, сверит баланс и отметит платежи */
+async function maybeSendStatementReminder(bot: Bot, user: ScheduledUser) {
+  const today = dayKeyOf(new Date(), user.timezone);
+  if (!user.statementReminders || weekdayOf(today) !== "воскресенье" || !isActiveUser(user)) return;
+  const recent = await prisma.importBatch.findFirst({
+    where: { userId: user.id, status: "APPLIED", appliedAt: { gte: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000) } },
+    select: { id: true },
+  });
+  if (recent || !(await canImport(user))) return;
+
+  const lock = await claim(user.id, "lastStatementReminderOn", today, user.lastStatementReminderOn);
+  if (!lock.claimed) return;
+  try {
+    await bot.api.sendMessage(String(user.telegramId), lines(
+      "📄 " + h("Обновим картину за неделю?"),
+      "Пришлите сюда PDF-выписку — я сам запишу траты, сверю баланс с банком и отмечу оплаченные кредиты.",
+      "",
+      muted("Kaspi: Kaspi Gold → «Выписка» → период → поделиться PDF с этим ботом. Так же — БЦК, Freedom и Alatau City Bank."),
+    ), { parse_mode: "HTML", reply_markup: new InlineKeyboard().text("Не напоминать", "sr:off") });
+  } catch (error) {
+    await lock.release();
+    console.error("Statement reminder failed:", errorMessage(error));
+  }
 }
 
 /**
  * «Захват» отправки на сегодня: условное обновление даты последней отправки.
  * Если крон запустится повторно или параллельно, второй вызов ничего не отправит.
  */
-async function claim(userId: string, field: "lastMorningOn" | "lastEveningOn" | "lastWeeklyOn" | "lastTrialReminderOn" | "lastWinbackOn", today: string, previous: string | null) {
+async function claim(
+  userId: string,
+  field: "lastMorningOn" | "lastEveningOn" | "lastWeeklyOn" | "lastTrialReminderOn" | "lastWinbackOn" | "lastStatementReminderOn",
+  today: string,
+  previous: string | null,
+) {
   const { count } = await prisma.user.updateMany({
     where: { id: userId, OR: [{ [field]: null }, { [field]: { not: today } }] },
     data: { [field]: today },
@@ -1285,7 +1375,7 @@ async function maybeSendWinback(bot: Bot, user: ScheduledUser) {
   const lock = await claim(user.id, "lastWinbackOn", today, user.lastWinbackOn);
   if (!lock.claimed) return;
   try {
-    const text = `👋 Не было записей уже ${silence} ${plural(silence, "день", "дня", "дней")}.\n\n${await budgetLine(user)}\n\nЗапишите трату сообщением или голосом — бот справится.`;
+    const text = `👋 Не было записей уже ${silence} ${plural(silence, "день", "дня", "дней")}.\n\n${await budgetLine(user)}\n\nНе хочется вбивать траты? Пришлите PDF-выписку банка — я запишу всё сам и сверю баланс.`;
     await bot.api.sendMessage(String(user.telegramId), text, { parse_mode: "HTML", reply_markup: openAppKeyboard("Открыть FinCopilot") });
     await prisma.user.update({ where: { id: user.id }, data: { winbackCount: { increment: 1 } } });
   } catch (error) {
@@ -1331,31 +1421,39 @@ export async function sendScheduledDigests(slot: "morning" | "evening") {
 
   async function deliverAll(user: ScheduledUser) {
     const today = dayKeyOf(new Date(), user.timezone);
+    // Кто неделю не заходил, не получает ежедневных итогов — только платежи и редкие напоминания
+    const active = isActiveUser(user);
     if (slot === "morning") {
-      if (user.morningDigest) {
+      if (active && user.morningDigest) {
         let paymentIds: string[] = [];
+        let askedIds: string[] = [];
         await deliver(user, "lastMorningOn", async () => {
           const morning = await buildMorning(user);
           paymentIds = morning.paymentIds;
+          askedIds = morning.askedIds;
           return morning;
-        }, () => prisma.scheduledPayment.updateMany({ where: { id: { in: paymentIds } }, data: { remindedAt: new Date() } }));
-      } else if (user.remindersEnabled) {
+        }, async () => {
+          await prisma.scheduledPayment.updateMany({ where: { id: { in: paymentIds } }, data: { remindedAt: new Date() } });
+          await markPaymentsAsked(askedIds, today);
+        });
+      } else {
         try {
-          result.sent += await sendPaymentReminders(bot, user);
+          result.sent += await sendPaymentNudges(bot, user, { remind: user.remindersEnabled, canAsk: active && user.remindersEnabled });
         } catch (error) {
           result.failed++;
-          console.error("Reminders failed:", errorMessage(error));
+          console.error("Payment nudges failed:", errorMessage(error));
         }
       }
-      if (user.weeklyDigest && isMonday(today)) {
+      if (active && user.weeklyDigest && isMonday(today)) {
         await deliver(user, "lastWeeklyOn", () => buildWeekly(user));
       }
       // Страховка: цель могла закрыться переводом, который бот не видел
       await notifyGoalsReached(user.id);
       await maybeSendTrialReminder(bot, user);
       await maybeSendWinback(bot, user);
-    } else if (user.eveningDigest) {
-      await deliver(user, "lastEveningOn", () => buildEvening(user));
+    } else {
+      if (active && user.eveningDigest) await deliver(user, "lastEveningOn", () => buildEvening(user));
+      await maybeSendStatementReminder(bot, user);
     }
   }
 }
