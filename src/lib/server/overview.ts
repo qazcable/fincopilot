@@ -12,12 +12,14 @@ import { recoveryTips } from "@/lib/domain/recovery";
 
 type BudgetUser = { id: string; timezone: string; cushion: bigint };
 
+const BALANCE_FRESH_DAYS = 7;
+
 /** Всё, что нужно для расчёта «можно тратить сегодня» — и для главного экрана, и для ответа бота */
 export async function getBudgetSnapshot(user: BudgetUser) {
   await ensureSchedule(user);
 
   const today = dayKeyOf(new Date(), user.timezone);
-  const [accounts, incomes, goalRows, pending, spentTodayAgg] = await Promise.all([
+  const [accounts, incomes, goalRows, pending, spentTodayAgg, lastImport] = await Promise.all([
     getAccountBalances(user.id),
     prisma.recurringIncome.findMany({ where: { userId: user.id } }),
     prisma.goal.findMany({ where: { userId: user.id, account: { archivedAt: null } }, orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }] }),
@@ -39,6 +41,7 @@ export async function getBudgetSnapshot(user: BudgetUser) {
       },
       _sum: { amount: true },
     }),
+    prisma.importBatch.findFirst({ where: { userId: user.id, status: "APPLIED" }, orderBy: { appliedAt: "desc" }, select: { appliedAt: true } }),
   ]);
 
   // Чужие деньги, пришедшие за последние 2 дня и ещё не отправленные дальше, покрывают сегодняшние переводы и оплаты
@@ -88,6 +91,8 @@ export async function getBudgetSnapshot(user: BudgetUser) {
     cushion: fromDb(user.cushion),
     savings: accounts.filter(a => !a.inBudget).map(a => ({ name: a.name, balance: a.balance })),
     payments: pendingPayments.filter(p => p.dueOn < horizon),
+    // Баланс сверяется с банком только выпиской; неделя без неё — минус может быть просто устаревшей цифрой
+    balanceUnverified: !lastImport?.appliedAt || Date.now() - lastImport.appliedAt.getTime() > BALANCE_FRESH_DAYS * 24 * 60 * 60 * 1000,
   });
 
   return {
